@@ -1,6 +1,6 @@
 // Luma service worker (§24). Cache-first for the app shell/static assets,
 // network-first for navigation with an offline fallback. API is never cached.
-const CACHE = "course-v1";
+const CACHE = "course-v5";
 const SHELL = ["/", "/course.html", "/runtime.js", "/manifest.webmanifest", "/icon-192.png"];
 
 self.addEventListener("install", (event) => {

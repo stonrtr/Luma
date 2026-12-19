@@ -922,6 +922,32 @@ header{scrollbar-width:none}header::-webkit-scrollbar{display:none}
 .lres.ok .lic{background:#2fb36c}.lres.bad .lic{background:#e46b6b}
 </style>
 <style>.acts.lauto{visibility:hidden;height:0;margin:0;overflow:hidden}</style>
+<style>
+.stag{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;color:#5d5d68;background:#f4f2f8;border-radius:999px;padding:4px 10px;white-space:nowrap;text-decoration:none;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.stag i{width:8px;height:8px;border-radius:2px;flex:none}
+a.stag:hover{background:#efe6fd;color:#7c2de0}
+.stag.tg{color:#2a8bd0;background:#e8f3fc}.stag.tg svg{flex:none}
+.stag.mut{color:#b4b3bc}
+</style>
+<style>
+/* exercise modes: full width, equal to the Today panel */
+.phead .phrow{display:flex;width:100%}
+:root[data-skin] .phead .phrow .seg{flex:1;width:100%;display:grid!important;grid-template-columns:repeat(4,1fr);box-sizing:border-box;padding:5px!important;border-radius:20px!important}
+:root[data-skin] .phead .phrow .seg button{width:100%;justify-content:center;padding:12px 8px!important;font-size:16px!important;border-radius:15px!important}
+</style>
+<style>
+.phead .phrow{display:flex;flex-wrap:wrap;width:100%}
+.phead .phrow .exm{flex:1 1 100%;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;padding:5px;border-radius:22px;background:#2a2a2e;box-sizing:border-box}
+.exm button{all:unset;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:9px 4px;border-radius:17px;color:#b9b9c2;font:600 15px "Inter Tight",system-ui,sans-serif;min-width:0;white-space:nowrap;transition:background .15s,color .15s}
+.exm button span{display:flex;align-items:center;gap:7px}
+.exm button svg{flex:none}
+.exm button small{font-size:11.5px;font-weight:500;opacity:.6}
+.exm button:hover:not(.on){color:#fff;background:rgba(255,255,255,.06)}
+.exm button.on{background:#fff;color:#141416}
+.exm button.on svg{color:#8b3fe6}
+.exm em{font-style:normal;font-size:10.5px;font-weight:700;background:#9b4ef0;color:#fff;border-radius:999px;padding:1px 7px}
+.exm button:focus-visible{outline:2px solid #c58bff;outline-offset:2px}
+</style>
 </head>
 <body>
 <button type="button" id="sbo" aria-label="Close lessons" title="Close lessons" aria-expanded="true"><span class="sbo-t">LESSONS</span><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></button>
@@ -3211,11 +3237,19 @@ function vGroup(x,now){const s=srsOf(x);
   if(s.progress<LEARNED&&(due||miss))return 'att';
   return s.progress>=LEARNED?'known':s.progress>=50?'almost':'learning';
 }
+
+const TG_ICO='<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M21.5 4.2 2.9 11.4c-1 .4-1 1.6.1 1.9l4.6 1.4 1.8 5.6c.2.7 1.1.9 1.6.4l2.6-2.4 4.8 3.5c.6.4 1.4.1 1.6-.6L22.9 5.5c.2-.9-.6-1.6-1.4-1.3zM9.6 14.3l8.9-7-7.2 8.2-.3 3.3-1.4-4.5z"/></svg>';
+function srcTag(x,u){
+  if(x.src==='telegram')return `<span class="stag tg" title="Added from the Telegram bot">${TG_ICO}Telegram</span>`;
+  if(u){const b=bookOf(u.id)||{},[c1]=coverOf(b),short=b.id==='mkt'?'Marketing':String(b.title||'').split(' ')[0];
+    return `<a class="stag" href="#b-${u.book}-${u.n}" title="${esc(b.title||'')} · Lesson ${u.n}: ${esc(u.title)}"><i style="background:${c1}"></i>${esc(short)} · L${u.n}</a>`}
+  return '<span class="stag mut">—</span>';
+}
 function renderVocab(){
   const all=Object.entries(V),now=Date.now();
   const list=all.filter(([,x])=>!VQ||(x.en+' '+x.ru).toLowerCase().includes(VQ.toLowerCase())).sort((a,b)=>(b[1].t||0)-(a[1].t||0));
   const ring=p=>`<span class="ring" style="--p:${p}%" title="Progress ${p} of 100"><span>${p}</span></span>`;
-  const rowH=([id,x])=>{const s=srsOf(x),u=findUnit(x.unit);return `<div class="wrow"><div class="wen"><b>${esc(x.en)}</b></div><div class="wru">${esc(x.ru)}</div><div class="wun">${u?`<a class="tag" href="#b-${u.book}-${u.n}" title="${esc((bookOf(u.id)||{}).title||'')}">${u.book==="mkt"?"":esc(((bookOf(u.id)||{}).title||"").split(" ")[0])+" · "}L${u.n}</a>`:'<span class="tag">—</span>'}</div><div class="wpr">${ring(s.progress)}</div><div class="wac"><button class="ibtn sm" data-vs="${id}" aria-label="Speak" title="Speak">${ICO.spk}</button><button class="ibtn sm on" data-vfav="${id}" aria-label="Remove from Words" title="Remove from Words">${ICO.star}</button></div></div>`};
+  const rowH=([id,x])=>{const s=srsOf(x),u=findUnit(x.unit);return `<div class="wrow"><div class="wen"><b>${esc(x.en)}</b></div><div class="wru">${esc(x.ru)}</div><div class="wun">${srcTag(x,u)}</div><div class="wpr">${ring(s.progress)}</div><div class="wac"><button class="ibtn sm" data-vs="${id}" aria-label="Speak" title="Speak">${ICO.spk}</button><button class="ibtn sm on" data-vfav="${id}" aria-label="Remove from Words" title="Remove from Words">${ICO.star}</button></div></div>`};
   const G=[['att','Needs attention'],['new','New'],['learning','Learning'],['almost','Almost there'],['known','Known']];
   const by={};G.forEach(([k])=>by[k]=[]);list.forEach(e=>by[vGroup(e[1],now)].push(e));
   const allAtt=all.filter(([,x])=>vGroup(x,now)==='att');
@@ -3314,7 +3348,8 @@ function renderSettings(){
   ${row('Speech speed','',seg('rate',[[0.8,'Slow'],[1,'Normal'],[1.2,'Fast']]))}
   ${row('Speak card on flip','',seg('autoPlay',[[false,'No'],[true,'Yes']]))}
   <div class="sreset"><button class="lnkbtn" data-act2="reset-srs">Reset word progress</button><button class="lnkbtn" data-act2="reset-ex">Clear lesson answers</button></div>
-  </div>`);
+  </div>${window.__acct?'<div class="pcard set" id="acctbox" style="margin-top:16px"></div>':''}`);
+  if(window.__acct)window.__acct.render(document.getElementById('acctbox'));
 }
 document.addEventListener('change',e=>{const t=e.target;if(t.dataset&&t.dataset.set){SET[t.dataset.set]=clampN(+t.value||0,+t.min,+t.max);saveSet();TQ=null}});
 document.addEventListener('click',e=>{const t=e.target.closest('[data-setv]');if(!t)return;let v=t.dataset.val;v=v==='true'?true:v==='false'?false:(v!==''&&!isNaN(+v)?+v:v);SET[t.dataset.setv]=v;saveSet();renderSettings()});
@@ -3419,6 +3454,7 @@ addEventListener('keydown',e=>{
 });
 
 
+addEventListener('keydown',e=>{if(e.key!==' '||e.repeat||e.target.closest('input,textarea,select,[contenteditable]'))return;if(!['learn','build'].includes(cur))return;const b=document.querySelector('[data-act2="say-cur"]');if(b&&b.offsetParent){e.preventDefault();b.click()}});
 /* ================= MISTAKES ================= */
 function mistakeList(){const out=[];UNITS.forEach(u=>{const sc=st(u.id).score||{};u.ex.forEach(e=>{const r=sc[e.id];if(r&&r.total&&r.ok<r.total&&!st(u.id).done[e.id])out.push({u,e,r})})});return out}
 function mistakeCount(){try{return mistakeList().length}catch(e){return 0}}
@@ -3515,7 +3551,10 @@ addEventListener('keydown',e=>{
 
 /* ---- page shell ---- */
 function pageHead(t,sub){
-  if(cur==='today'||cur==='learn'||cur==='sprint'||cur==='build'){t='Exercises';const mode=`<div class="seg"><button data-exmode="cards" class="${cur==='today'?'on':''}">Cards</button><button data-exmode="learn" class="${cur==='learn'?'on':''}">Learn</button><button data-exmode="build" class="${cur==='build'?'on':''}">Build</button><button data-exmode="sprint" class="${cur==='sprint'?'on':''}">Sprint</button></div>`;
+  if(cur==='today'||cur==='learn'||cur==='sprint'||cur==='build'){t='Exercises';const _n=Date.now(),_vs=Object.values(V),_due=_vs.filter(x=>{const s=srsOf(x);return s.rc>0&&s.due&&s.due<=_n}).length,_new=_vs.filter(x=>!(srsOf(x).rc>0)).length;
+    const _I={cards:'<path d="M5 7h11a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2z"/><path d="M7 4h11a2 2 0 0 1 2 2v9"/>',learn:'<path d="M2 9l10-5 10 5-10 5z"/><path d="M6 11v5c3 2 9 2 12 0v-5"/>',build:'<rect x="2" y="8" width="6" height="8" rx="1"/><rect x="9" y="8" width="6" height="8" rx="1"/><rect x="16" y="8" width="6" height="8" rx="1"/>',sprint:'<path d="M13 2L4 14h7l-1 8 9-12h-7z"/>'};
+    const _M=[['cards','today','Cards','Review',_due],['learn','learn','Learn','New words',_new],['build','build','Build','Spelling',0],['sprint','sprint','Sprint','60 seconds',0]];
+    const mode=`<div class="exm">${_M.map(([k,c,l,d,n])=>`<button data-exmode="${k}" class="${cur===c?'on':''}"><span><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${_I[k]}</svg>${l}${n?`<em>${n}</em>`:''}</span><small>${d}</small></button>`).join('')}</div>`;
     return `<div class="phead"><div class="phrow"><h2>${t}</h2>${mode}</div>${sub?`<p>${sub}</p>`:''}</div>`}
   if(cur==='vocab')t='Words';
   return `<div class="phead"><h2>${t}</h2>${sub?`<p>${sub}</p>`:''}</div>`}

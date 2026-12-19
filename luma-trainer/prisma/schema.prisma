@@ -21,6 +21,38 @@ model Doc {
   @@index([coll])
 }
 
+// --- Accounts ----------------------------------------------------------------
+model User {
+  id        String    @id @default(cuid())
+  email     String    @unique
+  name      String    @default("")
+  passHash  String
+  tgChatId  String?   @unique // linked Telegram chat
+  tgCode    String?   @unique // one-time code to link Telegram
+  createdAt DateTime  @default(now())
+  sessions  Session[]
+}
+
+model Session {
+  token     String   @id
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+// Per-user daily usage of paid APIs (AI, voice).
+model Usage {
+  userId String
+  day    String // YYYY-MM-DD (UTC)
+  ai     Int    @default(0)
+  tts    Int    @default(0)
+
+  @@id([userId, day])
+}
+
 // --- Legacy Luma tables -----------------------------------------------------
 // Not used by the course any more. Kept so the production database is not
 // altered destructively on deploy; drop them later if you want.

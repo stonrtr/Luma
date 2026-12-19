@@ -5,19 +5,43 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import { translateFast } from "./translate";
 import { getDoc, setDoc } from "./docs";
+import { db } from "../db";
+import { takeQuota } from "./auth";
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
-const ALLOWED_CHAT = (process.env.TELEGRAM_ALLOWED_CHAT_ID || "").trim();
 export const WEBHOOK_SECRET = process.env.TELEGRAM_WEBHOOK_SECRET || "";
-const VOCAB = "data/users/me/lists/vocab";
+const vocabOf = (userId: string) => `data/users/${userId}/lists/vocab`;
 
 export function hasTelegram(): boolean {
   return TOKEN.length > 0;
 }
 
-function isAllowed(chatId: number | string): boolean {
-  if (!ALLOWED_CHAT) return true; // не задан — отвечаем всем (для первичной настройки)
-  return String(chatId) === ALLOWED_CHAT;
+/** The account this chat is linked to, if any. */
+async function userOfChat(chatId: number | string): Promise<{ id: string; name: string } | null> {
+  return db.user.findUnique({ where: { tgChatId: String(chatId) }, select: { id: true, name: true } });
+}
+
+let botName = "";
+/** The bot's @username (for the "Open bot" link in Settings). */
+export async function botUsername(): Promise<string> {
+  if (botName || !TOKEN) return botName;
+  try {
+    const r = await fetch(API("getMe"), { signal: AbortSignal.timeout(8000) });
+    const j = (await r.json()) as { result?: { username?: string } };
+    botName = j.result?.username || "";
+  } catch {
+    /* ignore */
+  }
+  return botName;
+}
+
+async function linkChat(chatId: number, code: string): Promise<string> {
+  const c = code.trim().toUpperCase();
+  const u = c ? await db.user.findUnique({ where: { tgCode: c } }) : null;
+  if (!u) return "Код не подошёл. Открой курс → Settings → Telegram и нажми Connect ещё раз.";
+  await db.user.updateMany({ where: { tgChatId: String(chatId) }, data: { tgChatId: null } });
+  await db.user.update({ where: { id: u.id }, data: { tgChatId: String(chatId), tgCode: null } });
+  return `Готово${u.name ? ", " + esc(u.name) : ""}! Бот привязан к твоему профилю. Присылай слово или фразу — на русском или английском.`;
 }
 
 // Same id scheme as the web app, so a word added here and the same word
@@ -69,7 +93,7 @@ export async function setWebhook(url: string): Promise<{ ok: boolean; descriptio
 }
 
 // --- Ожидающие подтверждения переводы (в памяти, короткоживущие) -----------
-type Pending = { sourceLang: "en" | "ru"; fixed: string; candidates: string[]; expires: number };
+type Pending = { userId: string; sourceLang: "en" | "ru"; fixed: string; candidates: string[]; expires: number };
 const pending = new Map<string, Pending>();
 const PENDING_TTL_MS = 30 * 60 * 1000;
 const awaitingManual = new Map<number, string>(); // chatId → token
@@ -97,7 +121,7 @@ async function addWord(item: Pending, chosen: string): Promise<{ added: boolean;
   const en = item.sourceLang === "ru" ? chosen : item.fixed;
   const ru = item.sourceLang === "ru" ? item.fixed : chosen;
   const id = wordId(en);
-  const path = `${VOCAB}/${id}`;
+  const path = `${vocabOf(item.userId)}/${id}`;
   if (await getDoc(path)) return { added: false, en, ru };
   await setDoc(path, { en, ru, note: "", unit: "", t: Date.now(), ctx: "", src: "telegram" });
   return { added: true, en, ru };
@@ -108,15 +132,18 @@ async function handleMessage(msg: NonNullable<TgUpdate["message"]>): Promise<voi
   const text = (msg.text || "").trim();
   if (!text) return;
 
-  if (text === "/start" || text === "/help" || text === "/id") {
-    const idNote = ALLOWED_CHAT
-      ? ""
-      : `\n\nТвой chat id: <code>${chatId}</code>\nВпиши его в переменную <b>TELEGRAM_ALLOWED_CHAT_ID</b> на сервере, чтобы бот отвечал только тебе.`;
-    await sendMessage(chatId, `Привет! Пришли слово или фразу — на русском или английском. Переведу и по кнопке добавлю в Words, они попадут в повторение.${idNote}`);
+  const m = text.match(/^\/(?:start|link)(?:@\S+)?\s+(\S+)/i);
+  if (m) {
+    await sendMessage(chatId, await linkChat(chatId, m[1]));
     return;
   }
-  if (!isAllowed(chatId)) {
-    await sendMessage(chatId, "Этот бот приватный.");
+  const user = await userOfChat(chatId);
+  if (!user) {
+    await sendMessage(chatId, "Привет! Чтобы слова попадали в твой курс, привяжи бота: открой курс → Settings → Telegram → Connect. Или пришли сюда <code>/link КОД</code>.");
+    return;
+  }
+  if (text === "/start" || text === "/help") {
+    await sendMessage(chatId, "Пришли слово или фразу — на русском или английском. Переведу и по кнопке добавлю в Words, они попадут в повторение.");
     return;
   }
 
@@ -133,6 +160,10 @@ async function handleMessage(msg: NonNullable<TgUpdate["message"]>): Promise<voi
     }
   }
 
+  if (!(await takeQuota(user.id, "ai"))) {
+    await sendMessage(chatId, "Дневной лимит переводов исчерпан. Попробуй завтра.");
+    return;
+  }
   void sendTyping(chatId);
   try {
     const result = await translateFast(text);
@@ -140,7 +171,7 @@ async function handleMessage(msg: NonNullable<TgUpdate["message"]>): Promise<voi
       await sendMessage(chatId, "Не удалось перевести. Попробуй переформулировать.");
       return;
     }
-    const token = putPending({ sourceLang: result.sourceLang, fixed: result.fixed, candidates: result.candidates });
+    const token = putPending({ userId: user.id, sourceLang: result.sourceLang, fixed: result.fixed, candidates: result.candidates });
     const rows = result.candidates.map((t, i) => [{ text: `⭐ ${t}`.slice(0, 60), callback_data: `add:${token}:${i}` }]);
     rows.push([{ text: "✍️ Ввести свой перевод", callback_data: `own:${token}` }]);
     rows.push([{ text: "✖️ Не добавлять", callback_data: `skip:${token}` }]);
@@ -154,7 +185,6 @@ async function handleCallback(cb: NonNullable<TgUpdate["callback_query"]>): Prom
   const chatId = cb.message?.chat.id;
   const messageId = cb.message?.message_id;
   if (chatId === undefined || messageId === undefined) return answerCallback(cb.id);
-  if (!isAllowed(chatId)) return answerCallback(cb.id, "Приватный бот");
 
   const [action, token, idx] = (cb.data || "").split(":");
   const item = token ? pending.get(token) : undefined;
