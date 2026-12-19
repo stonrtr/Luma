@@ -1,53 +1,46 @@
-# Luma — тренажёр английского
+# English course
 
-Персональный тренажёр английских слов, фраз и грамматических правил с интервальным повторением (FSRS-подобная модель). Ты добавляешь только свой материал; приложение само решает, что и когда повторять.
+Interactive English courses: books with lessons (theory + exercises), saved words,
+spaced repetition (FSRS), daily goal, progress. Russian translation of any selected
+text. A Telegram bot adds words to your list.
 
-Стек: **Next.js 16 (App Router) · TypeScript · Prisma + SQLite · Tailwind v4**. Порт **3400**.
+Stack: **Next.js 16 · TypeScript · Prisma (SQLite locally, Postgres in prod)**. Port **3400**.
 
-## Возможности
+## How it is built
 
-- **Сегодня** — очередь повторения с приоритетом (просроченные → низкий прогресс → «не вспомнил» → давно не повторялись → новые). Пусто, когда повторять нечего.
-- **Карточка** — 3D-переворот, подсказка по одной букве, озвучка, оценки «Не вспомнил / С трудом / Легко», управление с клавиатуры (`Space`, `←↓→`, `↑` подсказка, `Shift` озвучка, `Esc`).
-- **Мои уроки** — темы → уроки → фразы, счётчики, сортировки, «Учить урок», архив, импорт, пересборка переводов.
-- **Мои фразы / Избранное** — единая коллекция, сортировки, звёздочка, редактирование, удаление с подтверждением.
-- **Правила** — грамматика генерируется LLM: объяснение, формула, примеры, маркеры, ошибки, сравнение и интерактивные упражнения с гибкой проверкой ответа.
-- **Прогресс** — метрики, распределение по прогрессу, активность за 7 дней.
-- **Настройки** — лимиты, критерии «выучено» (с пересчётом), голос/скорость/автоозвучка, тема, анимации.
-- **Импорт** — массово, без потери строк при ошибке переводчика; переводы догружаются в фоне.
-- **PWA** — устанавливается на телефон, работает офлайн-оболочка.
-- **Расширение браузера** (MV3) — сохраняет фразы из субтитров (см. `extension/`).
+- `public/course.html` — the whole app UI (one page). `/` serves it.
+- `public/runtime.js` — connects the page to this server: storage, AI, voice.
+- `app/api/kv` — storage. Everything (lesson progress, words, settings, books,
+  generated lessons) is saved as small JSON documents in the `Doc` table.
+- `app/api/ai` — AI on the server (Gemini first, then Anthropic). Used for
+  translations, new books and lessons, answer options and example sentences.
+  API keys stay on the server.
+- `app/api/tts` — server voice (Deepgram / Gemini / Azure, whichever is set);
+  without keys the page uses the browser voice.
+- `app/api/telegram/webhook` — Telegram bot: send a word or phrase, pick a
+  translation, it goes to Words.
 
-## Запуск
+## Run locally
 
 ```bash
 npm install
-npx prisma db push        # создать схему БД (prisma/luma.db)
-npx tsx prisma/seed.ts     # демо-данные (по желанию)
+npx prisma db push
 npm run dev -- -p 3400
 ```
 
-Открыть http://localhost:3400.
+Open http://localhost:3400.
 
-### Переменные окружения (`.env`, только на сервере — в клиент не попадают)
+## Environment (`.env`, server only)
 
 ```
-DATABASE_URL="file:/абсолютный/путь/prisma/luma.db"
-GEMINI_API_KEY="…"          # основной переводчик/генератор
-GEMINI_MODEL="gemini-2.5-flash"   # у free-tier gemini-2.5-pro квота = 0
-ANTHROPIC_API_KEY="…"       # резервный провайдер (необязательно)
-DEEPGRAM_API_KEY="…"        # серверный TTS (иначе — голос браузера)
+DATABASE_URL="file:./prisma/luma.db"      # prod: postgres://…
+GEMINI_API_KEY="…"                         # main AI provider
+ANTHROPIC_API_KEY="…"                      # fallback AI provider (optional)
+DEEPGRAM_API_KEY="…"                       # server voice (optional)
+TELEGRAM_BOT_TOKEN="…"                     # bot (optional)
+TELEGRAM_ALLOWED_CHAT_ID="…"               # only you can use the bot
+TELEGRAM_WEBHOOK_SECRET="…"
 ```
 
-Каскад перевода: **Gemini (с авто-переключением моделей при 429) → Anthropic → ручной ввод**. Ошибка LLM никогда не блокирует сохранение карточки.
-
-## Проверки
-
-```bash
-npm test          # unit-тесты (нормализация, импорт, FSRS, прогресс, подсказка, проверка ответов)
-npm run lint
-npm run build
-```
-
-## Расширение (субтитры)
-
-`chrome://extensions` → «Загрузить распакованное» → папка `extension/`. В настройках расширения указать адрес Luma (по умолчанию `http://localhost:3400`). Работает с YouTube, Netflix, HTML5-плеерами с текстовыми дорожками, произвольными subtitle-DOM, ручным выделением и снимком области как подсказкой. DRM не обходит и защищённое видео не скачивает.
+The app has no login: anyone with the address can open it. Keep the address
+private, or put it behind a password on the hosting side.

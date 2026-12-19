@@ -1,14 +1,13 @@
 {
-  "name": "Luma — тренажёр английского",
-  "short_name": "Luma",
-  "description": "Персональный тренажёр английских слов, фраз и правил с интервальным повторением.",
+  "name": "Marketing English",
+  "short_name": "English",
+  "description": "English courses with lessons, saved words and spaced repetition.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#0446c8",
-  "theme_color": "#0446c8",
-  "lang": "ru",
-  "orientation": "portrait-primary",
+  "background_color": "#f6f4fa",
+  "theme_color": "#7c2de0",
+  "lang": "en",
   "icons": [
     {
       "src": "/icon-192.png",

@@ -1,6 +1,7 @@
-// Luma Phrase Trainer — data model (spec §27)
-// JSON-shaped fields are stored as TEXT and (de)serialized in lib/db mappers,
-// keeping the schema portable across SQLite without relying on a Json scalar.
+// Course data model. The app stores everything as small JSON documents
+// (lessons progress, words, settings, books) addressed by a path, like
+// "data/users/me/lists/vocab/<id>". JSON is kept as TEXT so the schema stays
+// portable between SQLite (local) and Postgres (prod).
 
 generator client {
   provider = "prisma-client"
@@ -10,6 +11,19 @@ generator client {
 datasource db {
   provider = "sqlite"
 }
+
+model Doc {
+  path      String   @id // full path: <collection>/<id>
+  coll      String // parent collection path
+  data      String // JSON
+  updatedAt DateTime @updatedAt
+
+  @@index([coll])
+}
+
+// --- Legacy Luma tables -----------------------------------------------------
+// Not used by the course any more. Kept so the production database is not
+// altered destructively on deploy; drop them later if you want.
 
 model Topic {
   id        String   @id @default(cuid())

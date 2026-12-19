@@ -1,16 +1,15 @@
-// Telegram-бот: присылаешь русскую фразу → бот переводит на английский (через
-// тот же LLM, что и Luma) и предлагает добавить карточку в отдельный урок.
-// Токен живёт только на сервере (§28). Webhook: POST /api/telegram/webhook.
+// Telegram-бот: присылаешь слово или фразу (по-русски или по-английски) →
+// бот переводит и по кнопке добавляет её в Words курса. Токен живёт только
+// на сервере. Webhook: POST /api/telegram/webhook.
 import "server-only";
 import { randomUUID } from "node:crypto";
-import { db } from "../db";
 import { translateFast } from "./translate";
-import { getSettingsRow } from "./settings";
-import { estimateDifficulty } from "../difficulty";
+import { getDoc, setDoc } from "./docs";
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
 const ALLOWED_CHAT = (process.env.TELEGRAM_ALLOWED_CHAT_ID || "").trim();
 export const WEBHOOK_SECRET = process.env.TELEGRAM_WEBHOOK_SECRET || "";
+const VOCAB = "data/users/me/lists/vocab";
 
 export function hasTelegram(): boolean {
   return TOKEN.length > 0;
@@ -19,6 +18,17 @@ export function hasTelegram(): boolean {
 function isAllowed(chatId: number | string): boolean {
   if (!ALLOWED_CHAT) return true; // не задан — отвечаем всем (для первичной настройки)
   return String(chatId) === ALLOWED_CHAT;
+}
+
+// Same id scheme as the web app, so a word added here and the same word
+// starred in a lesson are one entry.
+function norm(s: string): string {
+  return String(s || "").toLowerCase().replace(/[’']/g, "'").replace(/[^a-z0-9' -]/g, " ").replace(/\s+/g, " ").trim();
+}
+function wordId(en: string): string {
+  let h = 5381;
+  for (const ch of norm(en)) h = ((h * 33) ^ ch.charCodeAt(0)) >>> 0;
+  return h.toString(36);
 }
 
 // --- Telegram Bot API ------------------------------------------------------
@@ -36,35 +46,12 @@ async function tg(method: string, body: unknown): Promise<void> {
     /* best-effort */
   }
 }
-
-function sendMessage(chatId: number | string, text: string, replyMarkup?: unknown): Promise<void> {
-  return tg("sendMessage", {
-    chat_id: chatId,
-    text,
-    parse_mode: "HTML",
-    disable_web_page_preview: true,
-    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-  });
-}
-
-function sendTyping(chatId: number | string): Promise<void> {
-  return tg("sendChatAction", { chat_id: chatId, action: "typing" });
-}
-
-function answerCallback(id: string, text?: string): Promise<void> {
-  return tg("answerCallbackQuery", { callback_query_id: id, ...(text ? { text } : {}) });
-}
-
-function editMessageText(chatId: number | string, messageId: number, text: string, replyMarkup?: unknown): Promise<void> {
-  return tg("editMessageText", {
-    chat_id: chatId,
-    message_id: messageId,
-    text,
-    parse_mode: "HTML",
-    disable_web_page_preview: true,
-    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-  });
-}
+const sendMessage = (chatId: number | string, text: string, replyMarkup?: unknown) =>
+  tg("sendMessage", { chat_id: chatId, text, parse_mode: "HTML", disable_web_page_preview: true, ...(replyMarkup ? { reply_markup: replyMarkup } : {}) });
+const sendTyping = (chatId: number | string) => tg("sendChatAction", { chat_id: chatId, action: "typing" });
+const answerCallback = (id: string, text?: string) => tg("answerCallbackQuery", { callback_query_id: id, ...(text ? { text } : {}) });
+const editMessageText = (chatId: number | string, messageId: number, text: string, replyMarkup?: unknown) =>
+  tg("editMessageText", { chat_id: chatId, message_id: messageId, text, parse_mode: "HTML", disable_web_page_preview: true, ...(replyMarkup ? { reply_markup: replyMarkup } : {}) });
 
 /** Зарегистрировать webhook (server-side, токен не покидает сервер). */
 export async function setWebhook(url: string): Promise<{ ok: boolean; description?: string }> {
@@ -72,92 +59,48 @@ export async function setWebhook(url: string): Promise<{ ok: boolean; descriptio
     const res = await fetch(API("setWebhook"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        url,
-        allowed_updates: ["message", "callback_query"],
-        ...(WEBHOOK_SECRET ? { secret_token: WEBHOOK_SECRET } : {}),
-      }),
+      body: JSON.stringify({ url, allowed_updates: ["message", "callback_query"], ...(WEBHOOK_SECRET ? { secret_token: WEBHOOK_SECRET } : {}) }),
       signal: AbortSignal.timeout(15000),
     });
-    const j = (await res.json()) as { ok: boolean; description?: string };
-    return j;
+    return (await res.json()) as { ok: boolean; description?: string };
   } catch (e) {
     return { ok: false, description: (e as Error).message };
   }
 }
 
 // --- Ожидающие подтверждения переводы (в памяти, короткоживущие) -----------
-type Pending = {
-  sourceLang: "en" | "ru"; // язык введённого текста
-  fixed: string; // введённый текст (известная сторона карточки)
-  candidates: string[]; // варианты перевода на другой язык (лучший первым)
-  chosen?: string; // выбранный пользователем перевод
-  expires: number;
-};
+type Pending = { sourceLang: "en" | "ru"; fixed: string; candidates: string[]; expires: number };
 const pending = new Map<string, Pending>();
 const PENDING_TTL_MS = 30 * 60 * 1000;
-
-// Чат ждёт ручной ввод перевода: chatId → token ожидающей фразы.
-const awaitingManual = new Map<number, string>();
-// Чат ждёт название нового урока: chatId → token.
-const awaitingLesson = new Map<number, string>();
-
-/** Добавить урок в список целей Telegram-импорта (чтобы был в кнопках впредь). */
-async function addTelegramTarget(lessonId: string): Promise<void> {
-  try {
-    const row = await getSettingsRow();
-    const parsed = JSON.parse(row.telegramLessonIds || "[]");
-    const ids: string[] = Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
-    if (!ids.includes(lessonId)) {
-      ids.push(lessonId);
-      await db.userSettings.update({ where: { id: "default" }, data: { telegramLessonIds: JSON.stringify(ids) } });
-    }
-  } catch {
-    /* best-effort */
-  }
-}
+const awaitingManual = new Map<number, string>(); // chatId → token
 
 function putPending(p: Omit<Pending, "expires">): string {
   const token = randomUUID().slice(0, 8);
   pending.set(token, { ...p, expires: Date.now() + PENDING_TTL_MS });
-  // Чистим протухшие.
   const now = Date.now();
   for (const [k, v] of pending) if (v.expires < now) pending.delete(k);
   return token;
 }
 
-// --- Обработка апдейтов -----------------------------------------------------
 type TgUpdate = {
-  message?: { chat: { id: number }; text?: string; from?: { id: number } };
-  callback_query?: {
-    id: string;
-    data?: string;
-    message?: { chat: { id: number }; message_id: number };
-    from?: { id: number };
-  };
+  message?: { chat: { id: number }; text?: string };
+  callback_query?: { id: string; data?: string; message?: { chat: { id: number }; message_id: number } };
 };
-
-// Поля карточки в зависимости от языка ввода: ввод — фиксированная сторона,
-// выбранный перевод — другая. Русские варианты в alternativeTranslations
-// сохраняем только когда переводили НА русский (ввод был английским).
-function cardFields(item: Pending, chosen: string) {
-  const english = item.sourceLang === "ru" ? chosen : item.fixed;
-  const russian = item.sourceLang === "ru" ? item.fixed : chosen;
-  const alts = item.sourceLang === "en" ? item.candidates.filter((c) => c !== chosen).slice(0, 4) : [];
-  return {
-    english,
-    russian,
-    alternativeTranslations: JSON.stringify(alts),
-    difficulty: estimateDifficulty(english),
-    translationStatus: "ready",
-    dueAt: new Date(),
-    source: JSON.stringify({ type: "telegram" }),
-  };
-}
 
 export async function handleUpdate(update: TgUpdate): Promise<void> {
   if (update.callback_query) return handleCallback(update.callback_query);
   if (update.message) return handleMessage(update.message);
+}
+
+/** Save to Words. Returns false when the word is already there. */
+async function addWord(item: Pending, chosen: string): Promise<{ added: boolean; en: string; ru: string }> {
+  const en = item.sourceLang === "ru" ? chosen : item.fixed;
+  const ru = item.sourceLang === "ru" ? item.fixed : chosen;
+  const id = wordId(en);
+  const path = `${VOCAB}/${id}`;
+  if (await getDoc(path)) return { added: false, en, ru };
+  await setDoc(path, { en, ru, note: "", unit: "", t: Date.now(), ctx: "", src: "telegram" });
+  return { added: true, en, ru };
 }
 
 async function handleMessage(msg: NonNullable<TgUpdate["message"]>): Promise<void> {
@@ -165,48 +108,16 @@ async function handleMessage(msg: NonNullable<TgUpdate["message"]>): Promise<voi
   const text = (msg.text || "").trim();
   if (!text) return;
 
-  // Команды и первичная настройка.
   if (text === "/start" || text === "/help" || text === "/id") {
     const idNote = ALLOWED_CHAT
       ? ""
       : `\n\nТвой chat id: <code>${chatId}</code>\nВпиши его в переменную <b>TELEGRAM_ALLOWED_CHAT_ID</b> на сервере, чтобы бот отвечал только тебе.`;
-    await sendMessage(
-      chatId,
-      `Привет! Пришли фразу на русском — переведу на английский и предложу добавить в один из твоих уроков Luma (уроки настраиваются в Luma → Настройки → «Импорт из Telegram»).${idNote}`
-    );
+    await sendMessage(chatId, `Привет! Пришли слово или фразу — на русском или английском. Переведу и по кнопке добавлю в Words, они попадут в повторение.${idNote}`);
     return;
   }
-
   if (!isAllowed(chatId)) {
     await sendMessage(chatId, "Этот бот приватный.");
     return;
-  }
-
-  // Ждём название нового урока?
-  const lessonToken = awaitingLesson.get(chatId);
-  if (lessonToken) {
-    awaitingLesson.delete(chatId);
-    const item = pending.get(lessonToken);
-    if (item && item.expires >= Date.now()) {
-      const title = text.slice(0, 160).trim();
-      const chosen = item.chosen || item.candidates[0];
-      if (!title) {
-        await sendMessage(chatId, "Пустое название. Пришли фразу заново.");
-        pending.delete(lessonToken);
-        return;
-      }
-      try {
-        const lesson = await db.lesson.create({ data: { title } });
-        await db.phraseCard.create({ data: { lessonId: lesson.id, ...cardFields(item, chosen) } });
-        pending.delete(lessonToken);
-        await addTelegramTarget(lesson.id); // чтобы урок был в кнопках впредь
-        await sendMessage(chatId, `✅ Урок «${escapeHtml(title)}» создан.\n<b>${escapeHtml(chosen)}</b> → «${escapeHtml(title)}»`);
-      } catch {
-        await sendMessage(chatId, "⚠️ Не удалось создать урок. Попробуй позже.");
-      }
-      return;
-    }
-    // Срок истёк — переведём это сообщение как новую фразу (ниже).
   }
 
   // Ждём ручной ввод перевода для ранее присланной фразы?
@@ -215,182 +126,74 @@ async function handleMessage(msg: NonNullable<TgUpdate["message"]>): Promise<voi
     awaitingManual.delete(chatId);
     const item = pending.get(awaitToken);
     if (item && item.expires >= Date.now()) {
-      const chosen = text;
-      item.chosen = chosen;
-      item.candidates = Array.from(new Set([chosen, ...item.candidates])).slice(0, 6);
-      const kb = await lessonKeyboard(awaitToken);
-      await sendMessage(chatId, `<b>${escapeHtml(chosen)}</b>\nДобавить в урок:`, kb);
+      pending.delete(awaitToken);
+      const r = await addWord(item, text).catch(() => null);
+      await sendMessage(chatId, r ? (r.added ? `✅ <b>${esc(r.en)}</b> — ${esc(r.ru)}\nДобавлено в Words.` : `Уже есть в Words: <b>${esc(r.en)}</b>`) : "⚠️ Не удалось сохранить. Попробуй позже.");
       return;
     }
-    // Срок истёк — просто переведём это сообщение как новую фразу (ниже).
   }
 
-  void sendTyping(chatId); // нативный «печатает…», пока идёт перевод
-
+  void sendTyping(chatId);
   try {
-    const result = await translateFast(text); // направление по языку ввода
-    const candidates = result.candidates;
-    if (candidates.length === 0) {
+    const result = await translateFast(text);
+    if (result.candidates.length === 0) {
       await sendMessage(chatId, "Не удалось перевести. Попробуй переформулировать.");
       return;
     }
-
-    const token = putPending({ sourceLang: result.sourceLang, fixed: result.fixed, candidates });
-
-    // Шаг 1: выбрать верный перевод (или ввести свой).
-    const rows = candidates.map((t, i) => [
-      { text: t.slice(0, 60), callback_data: `pick:${token}:${i}` },
-    ]);
-    rows.push([{ text: "✍️ Ввести свой", callback_data: `own:${token}` }]);
-    rows.push([{ text: "✖️ Отмена", callback_data: `skip:${token}` }]);
-
-    await sendMessage(chatId, `<b>${escapeHtml(text)}</b>\nВыбери верный перевод:`, {
-      inline_keyboard: rows,
-    });
+    const token = putPending({ sourceLang: result.sourceLang, fixed: result.fixed, candidates: result.candidates });
+    const rows = result.candidates.map((t, i) => [{ text: `⭐ ${t}`.slice(0, 60), callback_data: `add:${token}:${i}` }]);
+    rows.push([{ text: "✍️ Ввести свой перевод", callback_data: `own:${token}` }]);
+    rows.push([{ text: "✖️ Не добавлять", callback_data: `skip:${token}` }]);
+    await sendMessage(chatId, `<b>${esc(text)}</b>\nВыбери перевод — добавлю в Words:`, { inline_keyboard: rows });
   } catch {
     await sendMessage(chatId, "⚠️ Перевод временно недоступен (лимит или сеть). Попробуй ещё раз.");
   }
 }
 
-/** Клавиатура выбора урока (+ создать новый) для сохранения перевода. */
-async function lessonKeyboard(token: string): Promise<{ inline_keyboard: { text: string; callback_data: string }[][] }> {
-  const lessons = await targetLessons();
-  const rows = lessons.map((l) => [
-    { text: `📎 ${l.title}`.slice(0, 60), callback_data: `add:${token}:${l.id}` },
-  ]);
-  rows.push([{ text: "➕ Новый урок", callback_data: `new:${token}` }]);
-  rows.push([{ text: "✖️ Не добавлять", callback_data: `skip:${token}` }]);
-  return { inline_keyboard: rows };
-}
-
-/** Уроки-цели из настроек (в порядке отметки), только существующие/не архивные. */
-async function targetLessons(): Promise<{ id: string; title: string }[]> {
-  let ids: string[] = [];
-  try {
-    const row = await getSettingsRow();
-    const parsed = JSON.parse(row.telegramLessonIds || "[]");
-    if (Array.isArray(parsed)) ids = parsed.filter((x): x is string => typeof x === "string");
-  } catch {
-    ids = [];
-  }
-  if (ids.length === 0) return [];
-  const found = await db.lesson.findMany({
-    where: { id: { in: ids }, archived: false },
-    select: { id: true, title: true },
-  });
-  const byId = new Map(found.map((l) => [l.id, l]));
-  return ids.map((id) => byId.get(id)).filter((l): l is { id: string; title: string } => !!l);
-}
-
 async function handleCallback(cb: NonNullable<TgUpdate["callback_query"]>): Promise<void> {
   const chatId = cb.message?.chat.id;
   const messageId = cb.message?.message_id;
-  const data = cb.data || "";
-  if (chatId === undefined || messageId === undefined) {
-    await answerCallback(cb.id);
-    return;
-  }
-  if (!isAllowed(chatId)) {
-    await answerCallback(cb.id, "Приватный бот");
-    return;
-  }
+  if (chatId === undefined || messageId === undefined) return answerCallback(cb.id);
+  if (!isAllowed(chatId)) return answerCallback(cb.id, "Приватный бот");
 
-  const parts = data.split(":");
-  const action = parts[0];
-  const token = parts[1];
-  const lessonId = parts.slice(2).join(":"); // на случай двоеточий (у cuid их нет)
+  const [action, token, idx] = (cb.data || "").split(":");
   const item = token ? pending.get(token) : undefined;
 
   if (action === "skip") {
     if (token) pending.delete(token);
     awaitingManual.delete(chatId);
-    awaitingLesson.delete(chatId);
     await answerCallback(cb.id, "Отменено");
-    await editMessageText(chatId, messageId, "✖️ Отменено.");
+    await editMessageText(chatId, messageId, "✖️ Не добавлено.");
     return;
   }
-
-  // Создать новый урок: ждём его название следующим сообщением.
-  if (action === "new") {
-    if (!item || item.expires < Date.now()) {
-      await answerCallback(cb.id, "Устарело");
-      await editMessageText(chatId, messageId, "⌛ Срок истёк — пришли фразу заново.");
-      return;
-    }
-    const chosen = item.chosen || item.candidates[0];
-    awaitingLesson.set(chatId, token);
-    await answerCallback(cb.id, "Название урока");
-    await editMessageText(chatId, messageId, `<b>${escapeHtml(chosen)}</b>\n➕ Напиши название нового урока ответным сообщением.`);
+  if (!item || item.expires < Date.now()) {
+    await answerCallback(cb.id, "Устарело");
+    await editMessageText(chatId, messageId, "⌛ Срок истёк — пришли фразу заново.");
     return;
   }
-
-  // Ручной ввод: ждём следующее сообщение как перевод.
   if (action === "own") {
-    if (!item || item.expires < Date.now()) {
-      await answerCallback(cb.id, "Устарело");
-      await editMessageText(chatId, messageId, "⌛ Срок истёк — пришли фразу заново.");
-      return;
-    }
     awaitingManual.set(chatId, token);
     await answerCallback(cb.id, "Жду перевод");
-    await editMessageText(chatId, messageId, `<b>${escapeHtml(item.fixed)}</b>\n✍️ Напиши свой перевод ответным сообщением.`);
+    await editMessageText(chatId, messageId, `<b>${esc(item.fixed)}</b>\n✍️ Напиши свой перевод ответным сообщением.`);
     return;
   }
-
-  // Шаг 1 → 2: выбран верный перевод, теперь предлагаем урок.
-  if (action === "pick") {
-    if (!item || item.expires < Date.now()) {
-      await answerCallback(cb.id, "Устарело");
-      await editMessageText(chatId, messageId, "⌛ Срок истёк — пришли фразу заново.");
-      return;
-    }
-    const idx = Number(lessonId); // третья часть = индекс варианта
-    const chosen = item.candidates[idx];
-    if (!chosen) {
-      await answerCallback(cb.id);
-      return;
-    }
-    item.chosen = chosen;
-    await answerCallback(cb.id, "Выбрано");
-    const kb = await lessonKeyboard(token);
-    await editMessageText(chatId, messageId, `<b>${escapeHtml(chosen)}</b>\nДобавить в урок:`, kb);
-    return;
-  }
-
   if (action === "add") {
-    if (!item || item.expires < Date.now()) {
-      await answerCallback(cb.id, "Устарело");
-      await editMessageText(chatId, messageId, "⌛ Срок истёк — пришли фразу заново.");
-      return;
-    }
-    const chosen = item.chosen || item.candidates[0];
-    const lesson = lessonId
-      ? await db.lesson.findFirst({ where: { id: lessonId, archived: false }, select: { id: true, title: true } })
-      : null;
-    if (!lesson) {
-      await answerCallback(cb.id, "Урок не найден");
-      await editMessageText(chatId, messageId, "⚠️ Урок недоступен. Проверь выбор в настройках Luma.");
-      return;
-    }
+    const chosen = item.candidates[Number(idx)];
+    if (!chosen) return answerCallback(cb.id);
     pending.delete(token);
     try {
-      await db.phraseCard.create({ data: { lessonId: lesson.id, ...cardFields(item, chosen) } });
-      await answerCallback(cb.id, "Добавлено ✅");
-      await editMessageText(
-        chatId,
-        messageId,
-        `✅ <b>${escapeHtml(chosen)}</b> → «${escapeHtml(lesson.title)}»`
-      );
+      const r = await addWord(item, chosen);
+      await answerCallback(cb.id, r.added ? "Добавлено ✅" : "Уже есть");
+      await editMessageText(chatId, messageId, r.added ? `✅ <b>${esc(r.en)}</b> — ${esc(r.ru)}\nДобавлено в Words.` : `Уже есть в Words: <b>${esc(r.en)}</b>`);
     } catch {
       await answerCallback(cb.id, "Ошибка");
       await editMessageText(chatId, messageId, "⚠️ Не удалось сохранить. Попробуй позже.");
     }
     return;
   }
-
   await answerCallback(cb.id);
 }
 
-function escapeHtml(s: string): string {
+function esc(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
